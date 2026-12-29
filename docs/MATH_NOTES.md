@@ -62,3 +62,30 @@ difference is exactly zero.
 ## 8. American put exercise boundary
 S*(t) is the stock price below which exercising beats holding. It rises to the strike as
 expiry approaches. The steps in the chart come from the tree's discrete price nodes.
+
+## 9. Merton jump-diffusion
+The log price gets Poisson-many normal jumps on top of Brownian motion, and the drift is
+reduced by lambda * kappa so that the expected price still grows at r. Conditional on n
+jumps the price is lognormal, so the option price is a Poisson-weighted sum of
+Black-Scholes prices. Downward jumps fatten the left tail, and implied volatility becomes
+higher for low strikes: a skew.
+
+## 10. Breeden-Litzenberger
+Differentiating C = e^{-rT} E[max(S_T - K, 0)] twice in K gives e^{-rT} f(K). A second
+difference across strikes therefore recovers the density. Dividing by h^2 amplifies price
+noise, so strike spacing is a trade-off, as with numerical Greeks.
+
+## 11. Delta hedging
+Setup: sell one call (S=K=100, T=0.5, r=0.05, sigma=0.2) and hedge 20,000 paths.
+
+| Hedge            |  Mean | Std  | 1% quantile |
+|------------------|-------|------|-------------|
+| daily            |  0.01 | 0.44 |       -1.17 |
+| weekly           |  0.00 | 0.94 |       -2.60 |
+| daily, 0.1% fee  | -0.47 | 0.47 |       -1.85 |
+| weekly, 0.1% fee | -0.28 | 0.95 |       -2.97 |
+| daily, jumps     |  0.07 | 3.15 |      -14.26 |
+
+Hedging less often roughly doubles the spread but saves on fees. Jumps cannot be hedged
+with the stock alone: the hedge usually makes a small gain and occasionally a large loss.
+These paths are simulated under the risk-neutral measure.

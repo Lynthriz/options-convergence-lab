@@ -8,8 +8,11 @@ import numpy as np
 
 from .binomial import crr
 from .bsm import price
+from .iv_solver import implied_vol
 from .greeks_num import error_sweep
 from .monte_carlo import european_call
+from .reality_breaks import (JUMPS, breeden_litzenberger, hedge_pnl, lognormal_pdf,
+                             merton_price, merton_terminal, simulated_prices)
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 PARAMS = dict(S=100.0, K=105.0, T=1.0, r=0.05, sigma=0.2)
@@ -76,8 +79,80 @@ def exercise_boundary():
     _save(fig, "american_exercise_boundary.png")
 
 
-if __name__ == "__main__":
+def smile_and_density():
+    S, T, r, sigma = 100.0, 0.5, 0.05, 0.2
+    terminal = merton_terminal(S, T, r, sigma, **JUMPS)
+    forward = S * np.exp(r * T)
+
+    def iv(value, K, kind):
+        return implied_vol(value, S, K, T, r, kind=kind).sigma
+
+    fig, (left, right) = plt.subplots(1, 2, figsize=(12, 4.5))
+    fine, coarse = np.arange(70, 141), np.arange(70, 141, 5)
+    for strikes, simulated in [(fine, False), (coarse, True)]:
+        vols = []
+        for K in strikes:
+            kind = "put" if K < forward else "call"  # out-of-the-money side
+            value = (simulated_prices(terminal, [K], T, r, kind)[0] if simulated
+                     else merton_price(S, K, T, r, sigma, **JUMPS, kind=kind))
+            vols.append(iv(value, K, kind))
+        if simulated:
+            left.plot(strikes, vols, "o", label="simulated prices")
+        else:
+            left.plot(strikes, vols, label="Merton series")
+    left.axhline(sigma, ls="--", color="gray", label="diffusion sigma")
+    left.set(xlabel="strike", ylabel="implied volatility", title="Jumps create a skew")
+
+    strikes = np.arange(50.0, 161.0, 2.0)
+    x, density = breeden_litzenberger(
+        strikes, simulated_prices(terminal, strikes, T, r), T, r)
+    atm = iv(merton_price(S, S, T, r, sigma, **JUMPS), S, "call")
+    right.plot(x, density, label="recovered (jumps)")
+    right.plot(x, lognormal_pdf(x, S, T, r, atm), "--", label="log-normal, ATM vol")
+    right.set(xlabel="terminal price", ylabel="density",
+              title="Breeden-Litzenberger density")
+    for ax in (left, right):
+        ax.legend()
+        ax.grid(alpha=0.3)
+    _save(fig, "vol_smile_and_pdf.png")
+
+
+HEDGES = {
+    "daily": dict(every=1),
+    "weekly": dict(every=5),
+    "daily, 0.1% fee": dict(every=1, fee=0.001),
+    "weekly, 0.1% fee": dict(every=5, fee=0.001),
+    "daily, jumps": dict(every=1, jumps=JUMPS),
+}
+
+
+def delta_hedging():
+    results = {name: hedge_pnl(**setup) for name, setup in HEDGES.items()}
+    print(f"{'hedge':18s}{'mean':>8s}{'std':>8s}{'1% quantile':>13s}")
+    for name, pnl in results.items():
+        print(f"{name:18s}{pnl.mean():8.3f}{pnl.std():8.3f}{np.quantile(pnl, 0.01):13.3f}")
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4), sharex=True)
+    panels = [("Rebalancing", ["daily", "weekly"]),
+              ("Transaction costs", ["daily, 0.1% fee", "weekly, 0.1% fee"]),
+              ("Jumps", ["daily", "daily, jumps"])]
+    bins = np.linspace(-8, 5, 90)
+    for ax, (title, names) in zip(axes, panels):
+        for name in names:  # clip so that tail losses stay visible in the end bin
+            ax.hist(np.clip(results[name], bins[0], bins[-1]), bins=bins,
+                    density=True, alpha=0.6, label=name)
+        ax.set(title=title, xlabel="hedging P&L (end bins include outliers)", yscale="log")
+        ax.legend(fontsize=8)
+    _save(fig, "delta_hedge_pnl.png")
+
+
+def main():
     convergence()
     greek_error()
+    smile_and_density()
+    delta_hedging()
     exercise_boundary()
     print(f"Charts saved to {ASSETS}")
+
+
+if __name__ == "__main__":
+    main()
