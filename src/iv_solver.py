@@ -19,6 +19,12 @@ class IVResult(NamedTuple):
 def implied_vol(target: float, S: float, K: float, T: float, r: float,
                 q: float = 0.0, kind: str = "call") -> IVResult:
     """Solve price(sigma) = target. Only status "ok" should be trusted."""
+    if kind not in ("call", "put"):
+        raise ValueError("kind must be 'call' or 'put'")
+    if not all(np.isfinite(x) for x in (target, S, K, T, r, q)):
+        raise ValueError("model and target prices must be finite")
+    if S <= 0.0 or K <= 0.0:
+        raise ValueError("S and K must be positive")
     if T <= 0:
         raise ValueError("implied volatility requires T > 0")
     Sd, Kd = S * exp(-q * T), K * exp(-r * T)
@@ -50,9 +56,15 @@ def implied_vol(target: float, S: float, K: float, T: float, r: float,
             break
 
     if method == "brent":
-        if error(LOW) * error(HIGH) > 0:
+        low, high = LOW, HIGH
+        low_error = error(low)
+        high_error = error(high)
+        while high_error < 0.0 and high < 1e6:
+            high *= 2.0
+            high_error = error(high)
+        if low_error > 0.0 or high_error < 0.0:
             return IVResult(nan, "none", "no_root")
-        sigma = brentq(error, LOW, HIGH, xtol=1e-12)
+        sigma = brentq(error, low, high, xtol=1e-12)
 
     # Rounding noise in the price moves sigma by about noise / vega.
     vega = greeks(S, K, T, r, sigma, q, kind).vega

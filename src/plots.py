@@ -8,8 +8,8 @@ import numpy as np
 
 from .binomial import crr
 from .bsm import price
-from .iv_solver import implied_vol
 from .greeks_num import error_sweep
+from .iv_solver import implied_vol
 from .monte_carlo import european_call
 from .reality_breaks import (JUMPS, breeden_litzenberger, hedge_pnl, lognormal_pdf,
                              merton_price, merton_terminal, simulated_prices)
@@ -40,26 +40,34 @@ def convergence(seeds=50):
     steps = np.unique(np.geomspace(16, 4096, 60).astype(int))
     error = [abs(crr(**PARAMS, N=int(N), kind="call").price - exact) for N in steps]
     ax.loglog(steps, error, ".", color="black", label="CRR tree")
+    # Theoretical reference slopes
+    ax.loglog(ns, 6.0 * ns**-0.5, "--", color="gray", alpha=0.6, label=r"$O(N^{-1/2})$")
+    ax.loglog(ns, 20.0 * ns**-1.0, ":", color="gray", alpha=0.6, label=r"$O(N^{-1})$")
     ax.set(xlabel="N (samples for MC, steps for tree)",
            ylabel="pricing error (RMSE for MC)", title="Convergence to Black-Scholes")
-    ax.legend()
+    ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
     _save(fig, "convergence_loglog.png")
 
 
 def greek_error():
-    hs = np.logspace(-12, 0, 121)
+    hs = np.logspace(-20, 0, 201)
     fig, ax = plt.subplots(figsize=(8, 5))
     for name, scheme in [("delta", "forward"), ("delta", "central"),
-                         ("gamma", "central"), ("vega", "central")]:
+                         ("delta", "complex"), ("gamma", "central"),
+                         ("gamma", "complex"), ("vega", "central")]:
         error = error_sweep(name, hs, scheme, **PARAMS)
+        # Floor exact zeros slightly below axis minimum so loglog shows them cleanly
+        plot_err = np.where(error == 0.0, 1e-17, error)
         best = np.nanargmin(error)
-        line, = ax.loglog(hs, error, label=f"{name} {scheme}, h*={hs[best]:.0e}")
-        ax.plot(hs[best], error[best], "o", color=line.get_color())
+        label = f"{name} {scheme}, h*={hs[best]:.0e}"
+        line, = ax.loglog(hs, plot_err, label=label)
+        ax.plot(hs[best], plot_err[best], "o", color=line.get_color())
         print(f"{name:6s} {scheme:8s} best h={hs[best]:.1e}  error={error[best]:.1e}")
+    ax.set_ylim(1e-18, 1e1)
     ax.set(xlabel="bump size h", ylabel="absolute error",
-           title="Finite differences: rounding (left) vs truncation (right)")
-    ax.legend()
+           title="Finite differences (U-curve) vs. complex-step (no cancellation)")
+    ax.legend(fontsize=8)
     ax.grid(alpha=0.3)
     _save(fig, "greek_error_ucurve.png")
 
@@ -70,7 +78,9 @@ def exercise_boundary():
     fig, ax = plt.subplots(figsize=(8, 5))
     # Odd and even steps use different price nodes; keep the higher of each pair.
     boundary = np.fmax(result.boundary[:-1], result.boundary[1:])
-    ax.plot(params["T"] - result.times[:-1], boundary, lw=1.2, label="S*(t)")
+    time_to_maturity = params["T"] - result.times[:-1]
+    order = np.argsort(time_to_maturity)
+    ax.plot(time_to_maturity[order], boundary[order], lw=1.2, label="S*(t)")
     ax.axhline(params["K"], ls="--", color="gray", label="strike")
     ax.set(xlabel="time to maturity (years)", ylabel="stock price",
            title="American put: exercise when the stock is below S*")
@@ -85,7 +95,8 @@ def smile_and_density():
     forward = S * np.exp(r * T)
 
     def iv(value, K, kind):
-        return implied_vol(value, S, K, T, r, kind=kind).sigma
+        result = implied_vol(value, S, K, T, r, kind=kind)
+        return result.sigma if result.status == "ok" else np.nan
 
     fig, (left, right) = plt.subplots(1, 2, figsize=(12, 4.5))
     fine, coarse = np.arange(70, 141), np.arange(70, 141, 5)

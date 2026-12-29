@@ -24,8 +24,11 @@ def main(argv=None):
     make_charts()
     if argv:
         vol = rolling_volatility(load_prices(argv[0]))
-        print(f"21-day volatility: latest {vol.iloc[-1]:.3f}, "
-              f"min {vol.min():.3f}, max {vol.max():.3f}")
+        if vol.empty:
+            print("Not enough prices to calculate 21-day volatility")
+        else:
+            print(f"21-day volatility: latest {vol.iloc[-1]:.3f}, "
+                  f"min {vol.min():.3f}, max {vol.max():.3f}")
 
 
 if __name__ == "__main__":

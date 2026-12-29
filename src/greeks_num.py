@@ -1,18 +1,29 @@
-"""Finite-difference Greeks and the truncation vs. rounding error trade-off."""
+"""Finite-difference and complex-step Greeks."""
 import numpy as np
 
 from .bsm import greeks, price
 
-# greek -> (bumped argument, order of derivative, sign)
 SPEC = {"delta": ("S", 1, 1), "gamma": ("S", 2, 1), "vega": ("sigma", 1, 1),
         "theta": ("T", 1, -1), "rho": ("r", 1, 1)}
 
 
 def fd_greek(name: str, h: float, scheme: str = "central", *, S, K, T, r,
              sigma, q=0.0, kind="call") -> float:
-    """Bump-and-reprice estimate; NaN if the bump leaves the valid domain."""
+    """Estimate a Greek via forward FD, central FD, or complex-step."""
+    if name not in SPEC:
+        raise ValueError(f"unknown Greek: {name}")
+    if not np.isfinite(h) or h <= 0.0:
+        raise ValueError("h must be finite and positive")
+    if scheme not in ("central", "forward", "complex"):
+        raise ValueError("scheme must be 'central', 'forward', or 'complex'")
     arg, order, sign = SPEC[name]
     base = dict(S=S, K=K, T=T, r=r, sigma=sigma, q=q, kind=kind)
+    if scheme == "complex":
+        bumped = {**base, arg: base[arg] + 1j * h}
+        if order == 2:  # gamma = Im[delta(S + ih)] / h
+            return float(np.imag(greeks(**bumped).delta) / h)
+        return float(sign * np.imag(price(**bumped)) / h)
+
     offsets = {"central": (-1, 0, 1), "forward": (0, 1, 2)}[scheme]
     if arg != "r" and base[arg] + offsets[0] * h <= 0:
         return float("nan")
@@ -31,7 +42,6 @@ def fd_greek(name: str, h: float, scheme: str = "central", *, S, K, T, r,
 
 
 def error_sweep(name: str, hs, scheme: str = "central", **params) -> np.ndarray:
-    """Absolute error against the analytical Greek for each bump size."""
     exact = getattr(greeks(**params), name)
     return np.array([abs(fd_greek(name, float(h), scheme, **params) - exact)
                      for h in hs])

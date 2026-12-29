@@ -57,7 +57,11 @@ Forward difference error is O(h), central is O(h^2). Making h smaller also ampli
 rounding error, about eps/h for first derivatives and eps/h^2 for gamma, so the log-log
 error curve is U-shaped. Observed best h: 1e-6 (delta, forward), 8e-5 (delta, central),
 6e-3 (gamma). Sharp dips on the far left of gamma are where the computed second
-difference is exactly zero.
+difference is exactly zero. Complex-step differentiation reads the imaginary part
+of a complex-valued analytic price function and avoids subtracting nearly equal
+prices, so it remains accurate for much smaller h. It requires a complex-safe
+implementation and does not apply directly across non-analytic operations such as
+payoff `max` functions.
 
 ## 8. American put exercise boundary
 S*(t) is the stock price below which exercising beats holding. It rises to the strike as
@@ -89,3 +93,48 @@ Setup: sell one call (S=K=100, T=0.5, r=0.05, sigma=0.2) and hedge 20,000 paths.
 Hedging less often roughly doubles the spread but saves on fees. Jumps cannot be hedged
 with the stock alone: the hedge usually makes a small gain and occasionally a large loss.
 These paths are simulated under the risk-neutral measure.
+
+## 12. Barrier options and Brownian bridges
+For a continuously monitored down-and-out call, a path is removed as soon as the
+stock touches the lower barrier. Monitoring only at time-step endpoints misses
+some crossings and therefore gives an upward-biased price. Conditional on two
+log-price endpoints above the barrier, a Brownian bridge gives the probability
+that the segment stayed above it. Multiplying each path's payoff by the product
+of these conditional survival probabilities removes the time-discretization
+bias under the constant-volatility GBM model. The remaining error is Monte Carlo
+sampling error.
+
+## 13. Finite-difference PDE methods
+The explicit method is inexpensive but its time step must satisfy a stability
+restriction from the discrete diffusion operator. Crank-Nicolson is implicit and
+second-order in time for smooth data. The option payoff has a kink at the strike;
+several initial implicit half-steps (Rannacher smoothing) damp the resulting
+high-frequency error before Crank-Nicolson steps begin. For an American put,
+PSOR solves the value-versus-exercise constraint at each time step. The reported
+exercise boundary is a grid estimate and converges as the stock and time grids
+are refined.
+
+## 14. Heston stochastic volatility
+The variance follows a mean-reverting square-root process and is correlated with
+the stock return. The COS method prices from the characteristic function of the
+log return; its truncation interval and number of cosine terms control numerical
+error. Euler variance steps can go negative, so the simulation compares plain
+Euler clipping with full truncation. Full truncation uses non-negative variance
+in the stock update and drift/diffusion coefficients while retaining the raw
+variance state for the next update. A zero vol-of-vol value reduces the model to
+a lognormal stock with deterministic integrated variance.
+
+## 15. Digital-call delta
+A cash-or-nothing call has a discontinuous payoff, so the pathwise derivative is
+zero almost surely and misses the payoff's jump. The likelihood-ratio estimator
+uses the derivative of the lognormal path density instead; it remains valid for
+the discontinuous payoff. Central bump-and-reprice is also shown, with common
+random numbers used for the up and down bumps to reduce variance.
+
+## 16. Calibration and identifiability
+The Merton calibration fits diffusion volatility, jump intensity, mean log jump,
+and jump volatility to synthetic option quotes using bounded least squares. A
+small RMSE shows the quotes can be matched; it does not by itself mean each
+parameter is uniquely identified. The plotted two-parameter surface fixes the
+diffusion and jump volatilities and shows how jump intensity and mean jump size
+can compensate for each other.

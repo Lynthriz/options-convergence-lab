@@ -97,3 +97,10 @@ def test_iv_recovers_or_flags():
 
 def test_iv_rejects_arbitrage_price():
     assert implied_vol(101.0, 100, 100, 1, 0.03).status == "out_of_bounds"
+
+
+def test_iv_brackets_volatility_above_initial_search_limit():
+    target = price(100.0, 100.0, 1.0, 0.0, 10.5)
+    result = implied_vol(target, 100.0, 100.0, 1.0, 0.0)
+    assert result.status == "ok"
+    assert abs(result.sigma - 10.5) < 1e-6
