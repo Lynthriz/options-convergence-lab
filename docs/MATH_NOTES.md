@@ -34,3 +34,31 @@ Price increases with sigma (vega > 0), so there is at most one solution. Newton'
 divides by vega, which is nearly zero far from the money or near expiry. Brent's method
 is the fallback. A rounding error e in the price moves sigma by about e / vega, so a
 small vega means the answer is flagged rather than trusted.
+
+## 5. Monte Carlo
+The price is an average of discounted payoffs, so its standard error is s / sqrt(N):
+100 times more samples buy one more digit.
+
+- Antithetic: average the payoffs at Z and -Z. It helps when the two are negatively correlated.
+- Control variate: subtract beta (X - E[X]) for a correlated X whose mean is known.
+- Sobol: evenly spread points instead of random ones. Error bars come from independent scrambles.
+
+Observed for a call (S=100, K=105, 50 seeds): fitted RMSE slopes were -0.54 (naive),
+-0.49 (antithetic), -0.46 (control variate) and -1.02 (Sobol). The first three share the
+1/sqrt(N) rate and differ mainly in the constant.
+
+## 6. Arithmetic Asian call
+A sum of lognormals has no closed-form distribution, but their geometric mean is lognormal.
+The geometric Asian call is therefore exact, and it is highly correlated with the arithmetic
+one. As a control variate it cut the standard error about 30 times (0.0207 to 0.00068).
+
+## 7. Finite-difference Greeks
+Forward difference error is O(h), central is O(h^2). Making h smaller also amplifies
+rounding error, about eps/h for first derivatives and eps/h^2 for gamma, so the log-log
+error curve is U-shaped. Observed best h: 1e-6 (delta, forward), 8e-5 (delta, central),
+6e-3 (gamma). Sharp dips on the far left of gamma are where the computed second
+difference is exactly zero.
+
+## 8. American put exercise boundary
+S*(t) is the stock price below which exercising beats holding. It rises to the strike as
+expiry approaches. The steps in the chart come from the tree's discrete price nodes.
