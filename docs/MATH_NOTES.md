@@ -1,140 +1,512 @@
 # Math notes
 
+These notes describe the models and numerical approximations implemented in this
+repository. They are intended to make the examples auditable; numerical agreement
+with a reference formula is a check on the implementation, not a proof that every
+model assumption describes a real market.
+
+## Notation and conventions
+
+`S` is the current stock price, `K` the strike, `T` time to expiry in years, `r`
+the continuously compounded risk-free rate, `q` the continuous dividend yield,
+and `σ` annualized volatility. `Φ` and `φ` denote the standard normal CDF and PDF.
+Rates and volatilities are decimals: `0.20` means 20% per year. Prices are per
+share, and the code's vega and rho are derivatives per unit change in volatility
+and rate, respectively (not per percentage point).
+
 ## 1. Black-Scholes-Merton
-Under the risk-neutral measure, S_T = S exp((r - q - sigma^2/2)T + sigma sqrt(T) Z), Z ~ N(0,1).
-The option price is the discounted expected payoff, e^{-rT} E[payoff(S_T)]. Evaluating that integral gives
 
-    C = S e^{-qT} N(d1) - K e^{-rT} N(d2)
-    d1 = [ln(S/K) + (r - q + sigma^2/2)T] / (sigma sqrt(T)),   d2 = d1 - sigma sqrt(T)
+Under the risk-neutral measure, the stock follows geometric Brownian motion:
 
-N(d2) is the risk-neutral probability that the call finishes in the money.
+$$
+dS_t=(r-q)S_t\,dt+\sigma S_t\,dW_t,
+\qquad
+S_T=S\exp\left((r-q-\tfrac12\sigma^2)T+\sigma\sqrt{T}Z\right),
+\quad Z\sim N(0,1).
+$$
 
-The price also solves the PDE  Theta + 1/2 sigma^2 S^2 Gamma + (r - q) S Delta - rV = 0.
-The residual test checks that the analytical Greeks are consistent with this.
+For a payoff `g`, its arbitrage-free value in this model is
+`V=e^{-rT} E^Q[g(S_T)]`.
 
-## 2. Put-call parity
-max(S_T - K, 0) - max(K - S_T, 0) = S_T - K. Taking discounted expectations:
+For `σ > 0` and `T > 0`, define
 
-    C - P = S e^{-qT} - K e^{-rT}
+$$
+d_1=\frac{\ln(S/K)+(r-q+\tfrac12\sigma^2)T}{\sigma\sqrt{T}},
+\qquad d_2=d_1-\sigma\sqrt{T}.
+$$
 
-It needs no volatility model, only no-arbitrage, so it is a strong check on code.
+The European call and put prices are
 
-## 3. CRR binomial tree
-Each step of length dt moves S to Su or Sd, with u = e^{sigma sqrt(dt)}, d = 1/u and
-p = (e^{(r-q)dt} - d) / (u - d). Work backwards from the payoff. An American option
-takes max(continue, exercise) at every node.
+$$
+C=Se^{-qT}\Phi(d_1)-Ke^{-rT}\Phi(d_2),
+\qquad
+P=Ke^{-rT}\Phi(-d_2)-Se^{-qT}\Phi(-d_1).
+$$
 
-Observation (call, S=100, K=105, T=1, r=0.05, sigma=0.2): the error against BSM is
-+0.0049 at N=100, +0.0091 at N=101, +0.0046 at N=200, +0.0028 at N=201 and -0.0003
-at N=1000. It shrinks roughly like 1/N but oscillates, because the position of the
-strike between tree nodes changes with N.
+Under this model, `Φ(d₂)` is the risk-neutral probability that the call expires
+in the money. The analytical Greeks implemented by `src.bsm.greeks` use
+`ω = +1` for a call and `ω = -1` for a put:
+
+$$
+\Delta=\omega e^{-qT}\Phi(\omega d_1),\qquad
+\Gamma=\frac{e^{-qT}\phi(d_1)}{S\sigma\sqrt{T}},\qquad
+\text{Vega}=Se^{-qT}\phi(d_1)\sqrt{T},
+$$
+
+$$
+\rho=\omega KTe^{-rT}\Phi(\omega d_2),\qquad
+\Theta=-\frac{Se^{-qT}\phi(d_1)\sigma}{2\sqrt{T}}
++\omega qSe^{-qT}\Phi(\omega d_1)-\omega rKe^{-rT}\Phi(\omega d_2).
+$$
+
+Here theta is calendar-time theta, `∂V/∂t`; it is the negative of the derivative
+with respect to time-to-expiry `T`. The same price solves the Black-Scholes PDE:
+
+$$
+V_t+\tfrac12\sigma^2S^2V_{SS}+(r-q)SV_S-rV=0.
+$$
+
+`pde_residual` substitutes the analytical price and Greeks into this equation.
+At zero volatility the code returns the discounted deterministic payoff; Greeks
+are undefined at `T = 0` or `σ = 0` and are rejected there.
+
+## 2. Put-call parity and bounds
+
+The payoff identity `(S_T-K)^+-(K-S_T)^+=S_T-K` gives
+
+$$
+C-P=Se^{-qT}-Ke^{-rT}.
+$$
+
+For European options this also implies the no-arbitrage bounds
+
+$$
+\max(Se^{-qT}-Ke^{-rT},0)\le C\le Se^{-qT},
+\qquad
+\max(Ke^{-rT}-Se^{-qT},0)\le P\le Ke^{-rT}.
+$$
+
+These identities do not depend on volatility and make useful independent checks
+of pricing code.
+
+## 3. Binomial trees
+
+The Cox-Ross-Rubinstein (CRR) tree uses `N` steps of size `Δt=T/N`:
+
+$$
+u=e^{\sigma\sqrt{\Delta t}},\qquad d=u^{-1},\qquad
+p=\frac{e^{(r-q)\Delta t}-d}{u-d}.
+$$
+
+The one-step no-arbitrage condition is `0 < p < 1`. At node `(i,j)`,
+`S_{i,j}=S u^j d^{i-j}`. Starting from the terminal payoff, values are rolled
+back by
+
+$$
+V_{i,j}=e^{-r\Delta t}\big(pV_{i+1,j+1}+(1-p)V_{i+1,j}\big).
+$$
+
+For an American option, replace the continuation value at each node by the
+maximum of continuation and immediate exercise. `crr_averaged` averages the
+prices from `N` and `N+1` steps to reduce the familiar odd/even oscillation.
+`leisen_reimer` uses the Peizer-Pratt method 2 probability mapping and forces an
+odd number of steps. Neither the averaged tree nor the Leisen-Reimer tree removes
+all discretization error; the strike's position relative to terminal nodes still
+matters, and a convergence rate should be measured for the payoff and grid in use.
+The American-put boundary reported by CRR is the largest exercised stock node at
+each time, so it is also a grid estimate. The tree supports American calls too,
+but the PDE solver below is for American puts.
+
+For the call benchmark `S=100, K=105, T=1, r=0.05, σ=0.2, q=0`, the CRR errors
+`tree price − BSM price` are `+0.00488` at `N=100`, `+0.00914` at `N=101`,
+`+0.00465` at `N=200`, `+0.00284` at `N=201`, and `−0.00029` at `N=1000`.
+The alternating values show why one coarse grid is not enough to assess
+convergence.
 
 ## 4. Implied volatility
-Price increases with sigma (vega > 0), so there is at most one solution. Newton's method
-divides by vega, which is nearly zero far from the money or near expiry. Brent's method
-is the fallback. A rounding error e in the price moves sigma by about e / vega, so a
-small vega means the answer is flagged rather than trusted.
 
-## 5. Monte Carlo
-The price is an average of discounted payoffs, so its standard error is s / sqrt(N):
-100 times more samples buy one more digit.
+Implied volatility solves `V_BSM(σ)=V_market`. For positive time and strike, the
+European price is increasing in volatility because vega is positive, so an
+interior target has at most one solution. Before solving, the code checks the
+no-arbitrage price bounds above. A target at intrinsic value or at the upper
+bound has no finite, well-conditioned volatility solution.
 
-- Antithetic: average the payoffs at Z and -Z. It helps when the two are negatively correlated.
-- Control variate: subtract beta (X - E[X]) for a correlated X whose mean is known.
-- Sobol: evenly spread points instead of random ones. Error bars come from independent scrambles.
+The solver starts with Newton-Raphson, whose update is
+`σ_new = σ_old - (V_BSM(σ_old)-V_market)/Vega(σ_old)`. It falls back to Brent's
+bracketed method if Newton does not settle inside the search interval. The upper
+bracket is expanded when needed. `IVResult.status` distinguishes a usable result
+(`ok`) from a price with no time value, an out-of-bounds quote, a missing root, or
+an ill-conditioned estimate. Locally, a price error `ε_V` produces approximately
+`ε_σ ≈ ε_V/Vega`; this explains why deep in/out-of-the-money and short-dated
+options can have unstable implied volatilities even when price error is tiny.
 
-Observed for a call (S=100, K=105, 50 seeds): fitted RMSE slopes were -0.54 (naive),
--0.49 (antithetic), -0.46 (control variate) and -1.02 (Sobol). The first three share the
-1/sqrt(N) rate and differ mainly in the constant.
+## 5. Numerical Greeks
 
-## 6. Arithmetic Asian call
-A sum of lognormals has no closed-form distribution, but their geometric mean is lognormal.
-The geometric Asian call is therefore exact, and it is highly correlated with the arithmetic
-one. As a control variate it cut the standard error about 30 times (0.0207 to 0.00068).
+For a scalar price function `f(x)`, forward and central differences are
 
-## 7. Finite-difference Greeks
-Forward difference error is O(h), central is O(h^2). Making h smaller also amplifies
-rounding error, about eps/h for first derivatives and eps/h^2 for gamma, so the log-log
-error curve is U-shaped. Observed best h: 1e-6 (delta, forward), 8e-5 (delta, central),
-6e-3 (gamma). Sharp dips on the far left of gamma are where the computed second
-difference is exactly zero. Complex-step differentiation reads the imaginary part
-of a complex-valued analytic price function and avoids subtracting nearly equal
-prices, so it remains accurate for much smaller h. It requires a complex-safe
-implementation and does not apply directly across non-analytic operations such as
-payoff `max` functions.
+$$
+f'(x)\approx\frac{f(x+h)-f(x)}h,
+\qquad
+f'(x)\approx\frac{f(x+h)-f(x-h)}{2h}.
+$$
 
-## 8. American put exercise boundary
-S*(t) is the stock price below which exercising beats holding. It rises to the strike as
-expiry approaches. The steps in the chart come from the tree's discrete price nodes.
+The central second difference for gamma is
+`[V(S+h)-2V(S)+V(S-h)]/h²`. Forward truncation error is `O(h)` and central
+truncation error is `O(h²)`. Floating-point cancellation grows as `h` gets too
+small (roughly `ε_machine/h` for a first derivative and
+`ε_machine/h²` for a second derivative), producing the finite-difference U-curve.
+The numerical theta uses a bump in `T` and changes sign to report calendar-time
+theta.
 
-## 9. Merton jump-diffusion
-The log price gets Poisson-many normal jumps on top of Brownian motion, and the drift is
-reduced by lambda * kappa so that the expected price still grows at r. Conditional on n
-jumps the price is lognormal, so the option price is a Poisson-weighted sum of
-Black-Scholes prices. Downward jumps fatten the left tail, and implied volatility becomes
-higher for low strikes: a skew.
+For an analytic complex-valued implementation,
 
-## 10. Breeden-Litzenberger
-Differentiating C = e^{-rT} E[max(S_T - K, 0)] twice in K gives e^{-rT} f(K). A second
-difference across strikes therefore recovers the density. Dividing by h^2 amplifies price
-noise, so strike spacing is a trade-off, as with numerical Greeks.
+$$
+f'(x)\approx\frac{\operatorname{Im}f(x+ih)}h
+$$
 
-## 11. Delta hedging
-Setup: sell one call (S=K=100, T=0.5, r=0.05, sigma=0.2) and hedge 20,000 paths.
+avoids subtracting nearly equal real prices and has no first-order truncation
+error. The gamma implementation applies this to the analytic delta. Complex-step
+is not directly valid across non-analytic operations such as `max` in a simulated
+payoff; this repository uses it for the smooth BSM formula. Results still depend
+on floating-point precision and on the complex implementation being analytic in
+the bumped argument.
 
-| Hedge            |  Mean | Std  | 1% quantile |
-|------------------|-------|------|-------------|
-| daily            |  0.01 | 0.44 |       -1.17 |
-| weekly           |  0.00 | 0.94 |       -2.60 |
-| daily, 0.1% fee  | -0.47 | 0.47 |       -1.85 |
-| weekly, 0.1% fee | -0.28 | 0.95 |       -2.97 |
-| daily, jumps     |  0.07 | 3.15 |      -14.26 |
+For the benchmark in `src.plots.greek_error`, the sampled best steps are about
+`1e-6` for forward delta, `7.9e-5` for central delta, and `6.3e-3` for central
+gamma. These are grid-specific observations, not universal optimal steps.
 
-Hedging less often roughly doubles the spread but saves on fees. Jumps cannot be hedged
-with the stock alone: the hedge usually makes a small gain and occasionally a large loss.
-These paths are simulated under the risk-neutral measure.
+## 6. Monte Carlo and variance reduction
 
-## 12. Barrier options and Brownian bridges
-For a continuously monitored down-and-out call, a path is removed as soon as the
-stock touches the lower barrier. Monitoring only at time-step endpoints misses
-some crossings and therefore gives an upward-biased price. Conditional on two
-log-price endpoints above the barrier, a Brownian bridge gives the probability
-that the segment stayed above it. Multiplying each path's payoff by the product
-of these conditional survival probabilities removes the time-discretization
-bias under the constant-volatility GBM model. The remaining error is Monte Carlo
-sampling error.
+For discounted payoff samples `Y_i=e^{-rT}g(S_T^{(i)})`, the Monte Carlo estimate
+and its standard error are
 
-## 13. Finite-difference PDE methods
-The explicit method is inexpensive but its time step must satisfy a stability
-restriction from the discrete diffusion operator. Crank-Nicolson is implicit and
-second-order in time for smooth data. The option payoff has a kink at the strike;
-several initial implicit half-steps (Rannacher smoothing) damp the resulting
-high-frequency error before Crank-Nicolson steps begin. For an American put,
-PSOR solves the value-versus-exercise constraint at each time step. The reported
-exercise boundary is a grid estimate and converges as the stock and time grids
-are refined.
+$$
+\hat V=\frac1N\sum_{i=1}^NY_i,
+\qquad
+\widehat{SE}(\hat V)=\frac{s_Y}{\sqrt N}.
+$$
 
-## 14. Heston stochastic volatility
-The variance follows a mean-reverting square-root process and is correlated with
-the stock return. The COS method prices from the characteristic function of the
-log return; its truncation interval and number of cosine terms control numerical
-error. Euler variance steps can go negative, so the simulation compares plain
-Euler clipping with full truncation. Full truncation uses non-negative variance
-in the stock update and drift/diffusion coefficients while retaining the raw
-variance state for the next update. A zero vol-of-vol value reduces the model to
-a lognormal stock with deterministic integrated variance.
+Under ordinary independent sampling, multiplying the sample count by 100 reduces
+standard error by about 10, not 100.
 
-## 15. Digital-call delta
-A cash-or-nothing call has a discontinuous payoff, so the pathwise derivative is
-zero almost surely and misses the payoff's jump. The likelihood-ratio estimator
-uses the derivative of the lognormal path density instead; it remains valid for
-the discontinuous payoff. Central bump-and-reprice is also shown, with common
-random numbers used for the up and down bumps to reduce variance.
+- **Antithetic sampling** averages payoffs from `Z` and `−Z`. The independent
+  observations for the reported standard error are the pair averages; the method
+  helps when the two payoffs are negatively correlated.
+- **Control variate** uses a correlated variable `X` with known mean and returns
+  `Y − β(X−E[X])`. The code estimates `β` from the sample. For a European call,
+  the discounted stock is the control.
+- **Scrambled Sobol** uses 16 independently scrambled low-discrepancy replicates.
+  Its error estimate is the standard error across the 16 replicate means; it is
+  not the ordinary IID payoff formula applied to all points.
 
-## 16. Calibration and identifiability
-The Merton calibration fits diffusion volatility, jump intensity, mean log jump,
-and jump volatility to synthetic option quotes using bounded least squares. A
-small RMSE shows the quotes can be matched; it does not by itself mean each
-parameter is uniquely identified. The plotted two-parameter surface fixes the
-diffusion and jump volatilities and shows how jump intensity and mean jump size
-can compensate for each other.
+For the call benchmark `S=100, K=105, T=1, r=0.05, σ=0.2`, a 50-seed RMSE
+regression in `src.plots.convergence` measured slopes near `−0.54` (naive),
+`−0.49` (antithetic), `−0.46` (control variate), and `−1.02` (scrambled Sobol).
+These are finite-range empirical fits, not guaranteed asymptotic rates. The first
+three are consistent with the IID `N^{-1/2}` rate; the Sobol result is particular
+to this one-dimensional smooth payoff and setup.
+
+## 7. Arithmetic Asian call
+
+The arithmetic-average payoff is
+`(A−K)^+`, where `A=(1/m)Σ_{i=1}^m S_{iT/m}`. A sum of lognormal variables is not
+lognormal, so this arithmetic option has no simple Black-Scholes-style closed
+form. The geometric average
+`G=exp((1/m)Σ ln S_{iT/m})` is lognormal. For the equally spaced observation
+dates used by the code, `ln G ~ N(m_G,v_G)`, with
+
+$$
+m_G=\ln S+(r-q-\tfrac12\sigma^2)T\frac{m+1}{2m},
+\qquad
+v_G=\sigma^2T\frac{(m+1)(2m+1)}{6m^2}.
+$$
+
+Its call price is exact for those discrete dates:
+
+$$
+C_G=e^{-rT}\left[e^{m_G+v_G/2}\Phi(d_1^G)-K\Phi(d_2^G)\right],
+\quad d_1^G=\frac{m_G-\ln K+v_G}{\sqrt{v_G}},\quad
+d_2^G=d_1^G-\sqrt{v_G}.
+$$
+
+The arithmetic Asian Monte Carlo uses this geometric price as a control variate.
+For the demo's 100,000 paths and seed 0, the naive and controlled standard errors
+are about `0.0206` and `0.0007`, respectively. The exact values depend on the
+path count, seed, and averaging dates.
+
+## 8. Merton jump-diffusion
+
+Let jump log-sizes be `Y ~ N(μ_J, δ_J²)` and jump arrivals have Poisson intensity
+`λ`. Define
+
+$$
+\kappa=\mathbb E[e^Y-1]=e^{\mu_J+\delta_J^2/2}-1.
+$$
+
+For continuous yield `q`, the risk-neutral stock dynamics are
+
+$$
+\frac{dS_t}{S_{t-}}=(r-q-\lambda\kappa)dt+\sigma dW_t
++(e^Y-1)dN_t.
+$$
+
+The drift correction `−λκ` makes the expected stock growth `r−q` after accounting
+for jumps. Conditional on `n` jumps in `[0,T]`, the log return is normal. Set
+`λ' = λ(1+κ)`. The code's `merton_price` is the `q=0` specialization of the
+Poisson-weighted series
+
+$$
+V=\sum_{n=0}^{\infty}e^{-\lambda'T}\frac{(\lambda'T)^n}{n!}
+  V_{BSM}(S,K,T,r_n,\sigma_n),
+$$
+
+$$
+r_n=r-\lambda\kappa+\frac{n\ln(1+\kappa)}T,
+\qquad
+\sigma_n=\sqrt{\sigma^2+\frac{n\delta_J^2}T}.
+$$
+
+The implementation truncates this sum at `terms` (40 by default). The truncation
+should be checked if much larger intensities or maturities are used. Negative
+`μ_J` shifts probability toward downside jumps and can produce a left-skewed
+implied-volatility curve; the direction and size depend on the parameters.
+
+## 9. Breeden-Litzenberger density
+
+For a European call,
+
+$$
+C(K)=e^{-rT}\mathbb E[(S_T-K)^+],\qquad
+\frac{\partial C}{\partial K}=-e^{-rT}\Pr(S_T>K),\qquad
+\frac{\partial^2C}{\partial K^2}=e^{-rT}f_{S_T}(K).
+$$
+
+Thus `f_{S_T}(K)=e^{rT} C_{KK}(K)`. On the equally spaced strike grid required
+by `breeden_litzenberger`, the code estimates `C_KK` with a centered second
+difference. Differencing amplifies quote or Monte Carlo noise by about `1/h²`,
+so a very fine strike grid can make the recovered density noisier. The method
+recovers a density only when the call-price curve is sufficiently smooth and
+consistent with arbitrage-free prices.
+
+## 10. Discrete delta hedging
+
+The demo sells one call, receives its premium, and holds the BSM delta in shares.
+At each rebalancing date, cash pays for the share trade and then earns the risk-free
+rate. At expiry, the shares are liquidated and the call payoff is paid. Under the
+same GBM model, continuous frictionless hedging replicates the call; this code has
+finite rebalancing intervals and therefore leaves hedging error. Fees are charged
+on traded notional. In the jump experiment, paths use the risk-neutral Merton
+drift and jumps, while the hedge continues to use a BSM delta, so the hedge is
+misspecified.
+
+For the fixed seed and 20,000 paths in `hedge_pnl`, representative rounded results
+are:
+
+| Hedge | Mean P&L | Std. dev. | 1% quantile |
+|---|---:|---:|---:|
+| Daily | 0.01 | 0.44 | −1.17 |
+| Weekly | 0.00 | 0.94 | −2.60 |
+| Daily, 0.1% fee | −0.47 | 0.47 | −1.85 |
+| Weekly, 0.1% fee | −0.28 | 0.95 | −2.97 |
+| Daily, jumps | 0.07 | 3.15 | −14.26 |
+
+These are one simulated sample, not universal expected P&L values. Less frequent
+rebalancing and jumps widen the distribution in this setup; transaction costs
+lower the seller's average P&L.
+
+## 11. Barrier options and Brownian bridges
+
+A down-and-out call pays `(S_T−K)^+` only if the stock has never touched the lower
+barrier `B`. Discrete endpoint monitoring can miss a crossing between time steps,
+so it overprices the continuously monitored option. The analytic reflection
+formula in `down_and_out_call_exact` is valid for constant-volatility GBM and
+`0 < B < S`. Its cases depend on whether the strike lies above or below the
+barrier.
+
+The Monte Carlo bridge correction works in log-price coordinates. Write
+`X=ln S`, `b=ln B`, and let `x_0,x_1>b` be the two ends of a time interval `Δt`.
+Conditional on those endpoints, the probability that the Brownian bridge stayed
+above the barrier is
+
+$$
+p_{\mathrm{survive}}=1-\exp\left(-\frac{2(x_0-b)(x_1-b)}{\sigma^2\Delta t}\right).
+$$
+
+If either endpoint is at or below `b`, survival probability is zero. The code
+multiplies the interval survival probabilities and weights the discounted
+terminal payoff by that product. This removes endpoint-monitoring bias for GBM;
+the estimate still has Monte Carlo sampling error. Error bars in the chart show
+two estimated standard errors.
+The chart uses `S=115, K=105, B=102, T=1, r=0.05, σ=0.2`, 40,000 paths per
+estimate, and endpoint-monitoring step counts `4, 8, 16, 32, 64`.
+
+## 12. Finite-difference PDEs and American puts
+
+Using time-to-maturity `τ=T−t`, the European pricing PDE is
+
+$$
+V_\tau=\tfrac12\sigma^2S^2V_{SS}+(r-q)SV_S-rV,
+\qquad V(S,0)=(S-K)^+\ \text{or}\ (K-S)^+.
+$$
+
+On a uniform grid `S_i=i S_{max}/M`, the code approximates the spatial operator
+with centered differences. The boundary values are `V(0,τ)=0` and
+`V(S_max,τ)≈max(S_max e^{-qτ}−K e^{-rτ},0)` for a call;
+`V(0,τ)=K e^{-rτ}` and `V(S_max,τ)=0` for a European put. For the American put,
+the code uses `V(0,τ)=K` and `V(S_max,τ)=0`. `explicit_euler` advances directly
+and can become unstable for a time step that is too large. Its reported
+`dt_crit=1/(σ²M²+|r|)` is the implementation's practical stability diagnostic,
+not a universal sharp bound for every drift, yield, or grid. Stability also
+depends on the discrete operator's coefficients.
+
+Crank-Nicolson averages the spatial operator at the old and new time levels and
+is second-order in time for smooth solutions. The payoff kink can create
+high-frequency errors at the start, so `rannacher=True` first takes four
+implicit half-steps (two full time-step lengths) before continuing with
+Crank-Nicolson. Grid refinement is needed to assess error; coarse-grid errors
+need not decrease monotonically when the strike's alignment with the grid
+changes.
+
+For an American put, the value must satisfy
+
+$$
+V(S,\tau)\ge (K-S)^+.
+$$
+
+PSOR iterates the finite-difference linear system while projecting each update
+onto this constraint. At each time level the reported exercise boundary is the
+largest stock-grid node in the exercise region; it is therefore a grid estimate.
+At expiry the exact boundary is `K`. The returned PSOR times are ordered from
+`τ=0` (expiry) to `τ=T` (today).
+The convergence chart uses `S=100, K=105, T=1, r=0.05, σ=0.2`, `S_max=400`,
+and `M=N_t` in `{40, 80, 160, 320}`. Its PSOR boundary uses `M=160, N_t=120`.
+
+## 13. Heston stochastic volatility
+
+The Heston model replaces constant variance by a mean-reverting square-root
+process:
+
+$$
+\frac{dS_t}{S_t}=(r-q)dt+\sqrt{v_t}\,dW_t^S,
+\qquad
+dv_t=\kappa(\theta-v_t)dt+\xi\sqrt{v_t}\,dW_t^v,
+\qquad dW_t^S dW_t^v=\rho\,dt.
+$$
+
+Here `v₀` is initial variance, `κ` mean-reversion speed, `θ` long-run variance,
+`ξ` volatility of variance, and `ρ` correlation. The Feller condition
+`2κθ ≥ ξ²` is sufficient for the continuous-time variance process to stay
+strictly positive; the model itself can still be defined when the condition
+fails. A naive Euler variance step may become negative, so simulation compares
+Euler clipping with full truncation. Full truncation uses `max(v,0)` in the
+variance drift, variance diffusion, and stock step, but keeps the unprojected
+variance state for the next step.
+
+For `ξ>0`, the characteristic function of `ln(S_T/S)` has affine form
+`φ(u)=exp(C(u,T)+D(u,T)v₀)`. The implementation evaluates it with
+
+$$
+b=\kappa-\rho\xi i u,\qquad
+d=\sqrt{b^2+\xi^2(iu+u^2)},\qquad
+g=\frac{b-d}{b+d},
+$$
+
+$$
+C=iu(r-q)T+\frac{\kappa\theta}{\xi^2}
+\left[(b-d)T-2\ln\left(\frac{1-ge^{-dT}}{1-g}\right)\right],
+\qquad
+D=\frac{b-d}{\xi^2}\frac{1-e^{-dT}}{1-ge^{-dT}}.
+$$
+
+For COS pricing, let `x=ln(S/K)` and `Y=ln(S_T/K)`. The code uses the first two
+cumulants of `ln(S_T/S)`,
+
+$$
+c_1=(r-q)T+\frac{(1-e^{-\kappa T})(\theta-v_0)}{2\kappa}-\frac12\theta T,
+$$
+
+$$
+\begin{aligned}
+c_2=\frac{1}{8\kappa^3}\big[&\xi T\kappa e^{-\kappa T}(v_0-\theta)(8\kappa\rho-4\xi)\\
+&+\kappa\rho\xi(1-e^{-\kappa T})(16\theta-8v_0)\\
+&+2\theta\kappa T(-4\kappa\rho\xi+\xi^2+4\kappa^2)\\
+&+\xi^2((\theta-2v_0)e^{-2\kappa T}+\theta(6e^{-\kappa T}-7)+2v_0)\\
+&+8\kappa^2(v_0-\theta)(1-e^{-\kappa T})\big].
+\end{aligned}
+$$
+
+It chooses `a=min(x+c₁−L√c₂,−10⁻⁴)` and
+`b=max(x+c₁+L√c₂,10⁻⁴)`, so the interval includes the payoff kink at zero.
+The implementation floors `c₂` at `10⁻¹²` to keep the interval width positive.
+With
+`u_k=kπ/(b−a)`, the put coefficient in the code is
+
+$$
+V_k=\frac{2}{b-a}(\psi_k-\chi_k),\quad
+\psi_0=-a,\quad \psi_k=-\frac{\sin(u_ka)}{u_k}\ (k>0),
+$$
+
+$$
+\chi_k=\frac{\cos(u_ka)-e^a-u_k\sin(u_ka)}{1+u_k^2}.
+$$
+
+Then `P ≈ K e^{-rT} Σ'_k Re[φ(u_k)e^{iu_k(x−a)}] V_k`, where the prime gives
+the zero-frequency term half weight. The implementation obtains a call from
+put-call parity. Increasing `N` and checking interval sensitivity are practical
+convergence checks. At `ξ=0`, variance is deterministic with integrated value
+
+$$
+I_T=\theta T+(v_0-\theta)\frac{1-e^{-\kappa T}}\kappa,
+$$
+
+and the stock is lognormal with equivalent volatility `sqrt(I_T/T)`. The
+characteristic-function implementation handles this limiting case separately.
+The convergence chart uses `v₀=θ=0.04, κ=2, ξ=0.5, ρ=−0.7` and compares
+term counts through `N=256` with an `N=2048` reference.
+
+## 14. Digital-call delta and likelihood ratios
+
+A cash-or-nothing call pays one unit when `S_T>K`; its value and exact delta are
+
+$$
+V=e^{-rT}\Phi(d_2),\qquad
+\Delta=\frac{e^{-rT}\phi(d_2)}{S\sigma\sqrt{T}}.
+$$
+
+The pathwise derivative of the indicator payoff is zero almost surely and misses
+the contribution at the discontinuity. The likelihood-ratio method instead
+differentiates the lognormal path density. With `Z~N(0,1)`, its sample is
+
+$$
+e^{-rT}\mathbf 1_{\{S_T>K\}}\frac{Z}{S\sigma\sqrt{T}}.
+$$
+
+The central bump estimator uses common `Z` values for `S+h` and `S-h`, reducing
+variance relative to independent bumps. It remains a finite-difference estimate
+and can be noisy for a discontinuous payoff.
+
+## 15. Calibration and identifiability
+
+`generate_quotes` creates 39 synthetic Merton prices over 13 strikes and three
+maturities; it uses puts below the forward and calls at or above the forward.
+`calibrate_merton` fits `(σ, λ, μ_J, δ_J)` by bounded nonlinear least squares
+with bounds `[0.01, 1.5]`, `[0, 5]`, `[-0.8, 0.5]`, and `[0.01, 0.8]`, respectively,
+and reports the root mean squared price residual. A small residual means
+the model matches those quotes; it does not establish that every fitted
+parameter is uniquely identified. Different jump intensities and average jump
+sizes can offset one another.
+
+The loss-surface chart varies only `(λ, μ_J)` while fixing diffusion volatility
+at `0.2` and jump volatility at `0.15`, over `λ∈[0.2,1.5]` and
+`μ_J∈[−0.20,−0.02]`. It is a two-dimensional slice through the four-parameter
+objective, not the full calibration problem. The plotted fitted point comes from
+the four-parameter optimizer, so it need not be the exact minimum of that fixed-
+parameter slice.
+
+## Reproducing the figures
+
+From the repository root, the standard figures and numerical summaries are
+generated by `python -m src.run_demo`. The advanced figures are generated by
+`python -m src.plots_advanced --out-dir assets --barrier-paths 40000`. Results
+that use Monte Carlo depend on the fixed seeds and sample sizes in the scripts;
+all reported empirical slopes and P&L statistics are specific to those settings.
