@@ -252,12 +252,12 @@ $$
 
 The drift correction `−λκ` makes the expected stock growth `r−q` after accounting
 for jumps. Conditional on `n` jumps in `[0,T]`, the log return is normal. Set
-`λ' = λ(1+κ)`. The code's `merton_price` is the `q=0` specialization of the
-Poisson-weighted series
+`λ' = λ(1+κ)`. The code's `merton_price` uses the Poisson-weighted series,
+with the same continuous yield `q` passed into each BSM component:
 
 $$
 V=\sum_{n=0}^{\infty}e^{-\lambda'T}\frac{(\lambda'T)^n}{n!}
-  V_{BSM}(S,K,T,r_n,\sigma_n),
+  V_{BSM}(S,K,T,r_n,\sigma_n,q),
 $$
 
 $$
@@ -266,10 +266,15 @@ r_n=r-\lambda\kappa+\frac{n\ln(1+\kappa)}T,
 \sigma_n=\sqrt{\sigma^2+\frac{n\delta_J^2}T}.
 $$
 
-The implementation truncates this sum at `terms` (40 by default). The truncation
-should be checked if much larger intensities or maturities are used. Negative
-`μ_J` shifts probability toward downside jumps and can produce a left-skewed
-implied-volatility curve; the direction and size depend on the parameters.
+The default implementation chooses enough terms that both relevant omitted
+Poisson tails are at most `10⁻¹²`: the mixture tail with mean `λ'T` for calls,
+and the equivalent tail with mean `λT` for the put-component bound. Thus the
+absolute truncation error is at most `10⁻¹² max(Se^{-qT}, Ke^{-rT})`. Passing
+`terms` explicitly requests a fixed truncation, which is useful for convergence
+checks. `max_terms` limits the automatic expansion and raises an error if the
+requested tolerance cannot be met. Negative `μ_J` shifts probability toward
+downside jumps and can produce a left-skewed implied-volatility curve; the
+direction and size depend on the parameters.
 
 ## 9. Breeden-Litzenberger density
 
@@ -291,13 +296,16 @@ consistent with arbitrage-free prices.
 ## 10. Discrete delta hedging
 
 The demo sells one call, receives its premium, and holds the BSM delta in shares.
-At each rebalancing date, cash pays for the share trade and then earns the risk-free
-rate. At expiry, the shares are liquidated and the call payoff is paid. Under the
-same GBM model, continuous frictionless hedging replicates the call; this code has
-finite rebalancing intervals and therefore leaves hedging error. Fees are charged
-on traded notional. In the jump experiment, paths use the risk-neutral Merton
-drift and jumps, while the hedge continues to use a BSM delta, so the hedge is
-misspecified.
+The dividend yield `q` affects the stock drift, option premium, and delta. Cash
+receives an approximation to the continuous dividends on held shares, using the
+average of the interval's starting and ending stock prices. At each rebalancing
+date, cash pays for the share trade and earns the risk-free rate. At expiry, the
+shares are liquidated and the call payoff is paid. Under the same GBM model,
+continuous frictionless hedging replicates the call; finite rebalancing and the
+interval approximation to dividend cashflows leave discretization error. Fees
+are charged on traded notional. In the jump experiment, paths use the
+risk-neutral Merton drift and jumps, while the hedge continues to use a BSM
+delta, so the hedge is misspecified.
 
 For the fixed seed and 20,000 paths in `hedge_pnl`, representative rounded results
 are:
@@ -490,8 +498,11 @@ and can be noisy for a discontinuous payoff.
 `generate_quotes` creates 39 synthetic Merton prices over 13 strikes and three
 maturities; it uses puts below the forward and calls at or above the forward.
 `calibrate_merton` fits `(σ, λ, μ_J, δ_J)` by bounded nonlinear least squares
-with bounds `[0.01, 1.5]`, `[0, 5]`, `[-0.8, 0.5]`, and `[0.01, 0.8]`, respectively,
-and reports the root mean squared price residual. A small residual means
+with bounds `[0.01, 1.5]`, `[0, 5]`, `[-0.8, 0.5]`, and `[0.01, 0.8]`, respectively.
+It scales the optimizer using its local Jacobian and, by default, compares five
+deterministic starting points. The continuous yield `q` is used both when
+choosing put or call quotes relative to the forward and when pricing each quote.
+The fit reports the root mean squared price residual. A small residual means
 the model matches those quotes; it does not establish that every fitted
 parameter is uniquely identified. Different jump intensities and average jump
 sizes can offset one another.
@@ -502,6 +513,144 @@ at `0.2` and jump volatility at `0.15`, over `λ∈[0.2,1.5]` and
 objective, not the full calibration problem. The plotted fitted point comes from
 the four-parameter optimizer, so it need not be the exact minimum of that fixed-
 parameter slice.
+
+## 16. Carr-Madan FFT pricing
+
+Let `X=ln(S_T/S)` and let `φ_X(u)=E[e^{iuX}]`. For log-forward strike
+`k=ln(K/S)`, define the normalized call value
+`c(k)=e^{-rT}E[(e^X-e^k)^+]`. Carr-Madan damps this function by `e^{αk}` and
+evaluates its Fourier transform:
+
+$$
+c(k)=\frac{e^{-\alpha k}}{\pi}\int_0^\infty
+\operatorname{Re}\left[
+e^{-ivk}\frac{e^{-rT}\phi_X(v-(\alpha+1)i)}
+{\alpha^2+\alpha-v^2+i(2\alpha+1)v}
+\right]dv.
+$$
+
+The damping requires a finite `(α+1)`-st moment of the stock return. The code
+samples the integral on a uniform frequency grid, applies an FFT to obtain a
+uniform log-strike grid, and uses shape-preserving interpolation for requested
+strikes. Put prices follow from dividend-adjusted put-call parity. The default
+settings are numerical controls, not an error guarantee; compare frequency
+spacing and truncation when tighter accuracy is needed.
+
+The Merton log-return characteristic function used for this comparison is
+
+$$
+\phi_X(u)=\exp\left(iu(r-q-\lambda\kappa-\tfrac12\sigma^2)T
+-\tfrac12\sigma^2u^2T
++\lambda T\left(e^{iu\mu_J-\tfrac12\delta_J^2u^2}-1\right)\right).
+$$
+
+## 17. Heston quadratic-exponential simulation
+
+For a step `Δt`, the CIR variance process has conditional mean and variance
+
+$$
+m=\theta+(v_t-\theta)e^{-\kappa\Delta t},\qquad
+s^2=\frac{v_t\xi^2e^{-\kappa\Delta t}(1-e^{-\kappa\Delta t})}{\kappa}
++\frac{\theta\xi^2(1-e^{-\kappa\Delta t})^2}{2\kappa}.
+$$
+
+The QE scheme matches these moments with a non-negative quadratic-normal
+transition when `ψ=s²/m²` is small and a point-mass/exponential mixture when `ψ`
+is large. The code uses the threshold `ψ=1.5`. Its QE-M stock step applies a
+conditional moment correction so the discounted stock remains a martingale at
+the time-step level. This reduces the variance-transition and drift bias of
+Euler methods, while finite time steps still leave discretization error. When
+`ξ=0`, variance is deterministic and the implementation uses the exact
+integrated variance over each interval.
+
+With `γ₁=γ₂=1/2`, the QE-M coefficients are
+
+$$
+K_1=γ_1Δt(κρ/ξ-1/2)-ρ/ξ,\quad
+K_2=γ_2Δt(κρ/ξ-1/2)+ρ/ξ,\quad
+K_3=γ_1Δt(1-ρ^2),\quad K_4=γ_2Δt(1-ρ^2).
+$$
+
+Writing `M=E[exp((K₂+K₄/2)v_{t+Δt}) | v_t]`, the correction and log-stock step
+are
+
+$$
+K_0=-(K_1+K_3/2)v_t-\ln M,\qquad
+\Delta\ln S=(r-q)Δt+K_0+K_1v_t+K_2v_{t+Δt}
++\sqrt{K_3v_t+K_4v_{t+Δt}}Z,
+$$
+
+where `Z` is independent standard normal. The moment `M` is evaluated from the
+selected quadratic-normal or exponential-mixture variance transition.
+
+## 18. SVI surfaces and Dupire local volatility
+
+For log-forward moneyness `k` and maturity `T`, raw SVI models total implied
+variance as
+
+$$
+w(k,T)=a+b\left[\rho(k-m)+\sqrt{(k-m)^2+\sigma_{SVI}^2}\right].
+$$
+
+The fitter works in total variance and parameterizes the minimum of each slice
+as positive. It reports root-mean-square fit errors. Its calendar check samples
+whether `w(k,T)` is nondecreasing in maturity over the observed log-moneyness
+span; its butterfly check samples the
+normalized density factor
+
+$$
+g(k)=\left(1-\frac{k w_k}{2w}\right)^2
+-\frac{w_k^2}{4}\left(\frac1w+\frac14\right)+\frac12 w_{kk},
+$$
+
+and also checks the asymptotic wing slopes `b(1±ρ)≤2`. These are sampled
+diagnostics over a finite moneyness range, so they can find violations but do
+not certify the whole continuum. The implementation keeps that distinction
+visible in its result flags.
+
+Given a sufficiently smooth total-variance surface, the Dupire local variance
+in forward log-moneyness is `σ_loc²=w_T/g`, with the time derivative taken at
+fixed `k`. The code refuses to derive local volatility if either sampled
+arbitrage check fails unless the caller explicitly enables exploration. It
+returns `NaN` where sampled `w_T` or `g` is non-positive, rather than masking an
+arbitrage or unstable denominator.
+
+## 19. American options with discrete cash dividends
+
+The event-driven PSOR solver accepts dividends `(t_i,D_i)` measured from today.
+Between dates it solves the Black-Scholes PDE. At an ex-dividend date, the
+backward value map is
+
+$$
+V(t_i^-,S)=\max\left((S-K)^+,\;V(t_i^+,\max(S-D_i,0))\right)
+$$
+
+for calls, with `(K-S)^+` substituted for puts. The maximum is the American
+exercise choice immediately before the stock price drops by the cash dividend.
+The time grid includes each event, and the mapped value is interpolated back to
+the stock grid. Results depend on both grids and the interpolation at dividend
+dates; refine `M` and `N_t` to measure this error. The solver also allows
+continuous yield `q` between cash dividend dates.
+
+## 20. Multilevel Monte Carlo for arithmetic Asians
+
+For level `ℓ`, let `P_ℓ` be the discounted arithmetic-average payoff sampled on
+`base_steps·2^ℓ` fixing dates. The telescoping identity
+
+$$
+E[P_L]=E[P_0]+\sum_{\ell=1}^{L}E[P_\ell-P_{\ell-1}]
+$$
+
+lets the estimator use many cheap coarse paths and fewer fine paths. The fine
+and coarse paths share Brownian increments: each coarse increment is the sum of
+its paired fine increments. A pilot estimates level variances, then production
+paths are allocated approximately in proportion to `sqrt(V_l/C_l)` for the
+path-step budget derived from `n0`. The reported standard error combines the
+independent level variances; `steps_evaluated` includes pilot and production
+work. The finest pilot correction mean is returned as a discretization-bias
+diagnostic. This estimates the finest level's discretely monitored Asian price;
+the standard error does not include remaining time-discretization bias versus a
+continuous-average contract.
 
 ## Reproducing the figures
 

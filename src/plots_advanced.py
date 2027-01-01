@@ -1,4 +1,4 @@
-"""Reproducible charts for complex-step, PDE/PSOR, barriers, Heston, and calibration.
+"""Reproducible charts for numerical methods, stochastic models, and calibration.
 
 Run this file from the project root, where the ``src`` package is importable:
 
@@ -28,11 +28,16 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src.calibration import calibrate_merton, generate_quotes, loss_surface
+from src.fourier import carr_madan_fft
 from src.greeks_num import error_sweep
-from src.heston import HestonParams, cos_price
-from src.monte_carlo import down_and_out_call_exact, down_and_out_call_mc
-from src.pde import american_put_psor, convergence_study
-from src.reality_breaks import JUMPS
+from src.heston import HestonParams, characteristic_function, cos_price, mc_heston
+from src.iv_solver import implied_vol
+from src.mlmc import mlmc_asian_call
+from src.monte_carlo import asian_call, down_and_out_call_exact, down_and_out_call_mc
+from src.pde import american_option_psor, american_put_psor, convergence_study
+from src.reality_breaks import (JUMPS, merton_characteristic_function,
+                                merton_price)
+from src.svi import dupire_local_vol, fit_svi_surface, svi_total_variance
 
 
 DEFAULT_OUT_DIR = Path(__file__).resolve().parents[1] / "assets"
@@ -224,6 +229,168 @@ def plot_merton_loss_contour(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
     return _save_figure(fig, out_dir, "merton_loss_contour.png")
 
 
+def plot_fourier_pricer_comparison(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
+    """Compare Carr-Madan FFT against independent COS and Merton references."""
+    out_dir = _make_output_dir(out_dir)
+    strikes = np.linspace(75.0, 135.0, 25)
+    hp = HestonParams(v0=0.04, kappa=2.0, theta=0.04, xi=0.5, rho=-0.7)
+    heston_cf = lambda u: characteristic_function(u, 1.0, 0.05, 0.0, hp)
+    fft_heston = carr_madan_fft(100.0, 1.0, 0.05, 0.0, strikes, heston_cf, n=8192)
+    cos_heston = np.array([
+        cos_price(100.0, K, 1.0, 0.05, 0.0, hp, N=2048) for K in strikes
+    ])
+    merton_cf = lambda u: merton_characteristic_function(
+        u, 1.0, 0.05, 0.0, 0.2, **JUMPS
+    )
+    fft_merton = carr_madan_fft(100.0, 1.0, 0.05, 0.0, strikes, merton_cf, n=8192)
+    series_merton = np.array([
+        merton_price(100.0, K, 1.0, 0.05, 0.2, **JUMPS) for K in strikes
+    ])
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
+    axes[0].plot(strikes, cos_heston, label="Heston COS reference", linewidth=2)
+    axes[0].plot(strikes, fft_heston, "o", markersize=3, label="Carr–Madan FFT")
+    axes[0].set(title="Heston prices", xlabel="Strike", ylabel="Call price")
+    axes[1].plot(strikes, series_merton, label="Merton Poisson series", linewidth=2)
+    axes[1].plot(strikes, fft_merton, "o", markersize=3, label="Carr–Madan FFT")
+    axes[1].set(title="Merton prices", xlabel="Strike", ylabel="Call price")
+    for ax in axes:
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+    return _save_figure(fig, out_dir, "fourier_pricer_comparison.png")
+
+
+def plot_heston_qe_convergence(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
+    """Compare QE-M and full-truncation Heston estimates across time steps."""
+    out_dir = _make_output_dir(out_dir)
+    hp = HestonParams(v0=0.04, kappa=1.0, theta=0.04, xi=0.6, rho=-0.7)
+    ref = cos_price(100.0, 105.0, 1.0, 0.05, 0.0, hp, N=512)
+    steps_list = (25, 50, 100, 200)
+    results = {}
+    for scheme in ("full_truncation", "qe"):
+        results[scheme] = [
+            mc_heston(100.0, 105.0, 1.0, 0.05, 0.0, hp,
+                      steps=steps, n=30_000, scheme=scheme, seed=14)
+            for steps in steps_list
+        ]
+
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
+    for scheme, marker in (("full_truncation", "o"), ("qe", "s")):
+        estimates = [result[0] for result in results[scheme]]
+        errors = [2.0 * result[1] for result in results[scheme]]
+        label = "QE-M" if scheme == "qe" else "Full truncation"
+        ax.errorbar(steps_list, estimates, yerr=errors, marker=marker, capsize=3,
+                    label=f"{label} (±2 SE)")
+    ax.axhline(ref, color="black", linestyle="--", label=f"COS reference ({ref:.4f})")
+    ax.set(xlabel="Variance time steps", ylabel="Call price",
+           title="Heston Monte Carlo: QE-M and Full Truncation")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    return _save_figure(fig, out_dir, "heston_qe_convergence.png")
+
+
+def plot_svi_surface_and_local_vol(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
+    """Fit SVI slices to synthetic Merton implied vols and display Dupire vol."""
+    out_dir = _make_output_dir(out_dir)
+    S, r, q = 100.0, 0.05, 0.0
+    maturities = np.array([0.25, 0.5, 1.0, 1.5])
+    strike_grid = np.linspace(65.0, 145.0, 21)
+    strikes = np.tile(strike_grid, (maturities.size, 1))
+    implied = np.empty_like(strikes)
+    for i, T in enumerate(maturities):
+        forward = S * np.exp((r - q) * T)
+        for j, K in enumerate(strike_grid):
+            kind = "put" if K < forward else "call"
+            quote = merton_price(S, K, T, r, 0.2, **JUMPS, kind=kind, q=q)
+            result = implied_vol(quote, S, K, T, r, q=q, kind=kind)
+            if result.status != "ok":
+                raise RuntimeError(f"synthetic quote at T={T:g}, K={K:g} has no usable IV")
+            implied[i, j] = result.sigma
+
+    surface = fit_svi_surface(S, r, q, strikes, maturities, implied)
+    k_grid = np.linspace(-0.7, 0.7, 181)
+    local_k, local_vol = dupire_local_vol(surface, k_grid)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8))
+    for i, T in enumerate(maturities):
+        forward = S * np.exp((r - q) * T)
+        ax1.scatter(np.log(strike_grid / forward), implied[i], s=14)
+        ax1.plot(k_grid, np.sqrt(svi_total_variance(k_grid, surface.parameters[i]) / T),
+                 label=f"T={T:g}")
+    ax1.set(title="Merton synthetic IVs and SVI fits", xlabel="Log-forward moneyness",
+            ylabel="Implied volatility")
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+    image = ax2.pcolormesh(local_k, maturities, local_vol, shading="auto", cmap="viridis")
+    fig.colorbar(image, ax=ax2, label="Local volatility")
+    diag = surface.diagnostics
+    ax2.set(title=("Dupire local volatility\n"
+                   f"calendar check: {diag.calendar_arbitrage_free}, "
+                   f"butterfly check: {diag.butterfly_arbitrage_free}"),
+            xlabel="Log-forward moneyness", ylabel="Maturity (years)")
+    return _save_figure(fig, out_dir, "svi_local_volatility.png")
+
+
+def plot_discrete_dividend_exercise(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
+    """Show the early-exercise boundary of an American call around dividends."""
+    out_dir = _make_output_dir(out_dir)
+    T = 1.0
+    dividend_schedule = ((0.25, 12.0), (0.70, 4.0))
+    result = american_option_psor(
+        100.0, 90.0, T, 0.05, 0.2, kind="call",
+        cash_dividends=dividend_schedule, S_max=420.0, M=200, N_t=200,
+    )
+    calendar_time = T - result.times
+    finite = np.isfinite(result.boundary)
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
+    if np.any(finite):
+        order = np.argsort(calendar_time[finite])
+        ax.scatter(calendar_time[finite][order], result.boundary[finite][order],
+                   s=24, label="PSOR exercise boundary")
+    else:
+        ax.text(0.5, 0.5, "No exercise boundary on this grid", ha="center", va="center",
+                transform=ax.transAxes)
+    for index, (time, amount) in enumerate(dividend_schedule):
+        ax.axvline(time, color=f"C{index + 1}", linestyle="--",
+                   label=f"Cash dividend {amount:g}")
+    ax.axhline(90.0, color="gray", linestyle=":", label="Strike")
+    ax.set(xlabel="Calendar time from valuation (years)", ylabel="Spot boundary",
+           title="American Call Exercise Around Cash Dividends")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    return _save_figure(fig, out_dir, "american_cash_dividend_boundary.png")
+
+
+def plot_mlmc_efficiency(out_dir: Path = DEFAULT_OUT_DIR) -> Path:
+    """Compare estimated sampling error against simulated path-step work."""
+    out_dir = _make_output_dir(out_dir)
+    params = dict(S=100.0, K=105.0, T=1.0, r=0.05, sigma=0.2)
+    n0_values = (2_048, 4_096, 8_192, 16_384)
+    mlmc_results = [
+        mlmc_asian_call(**params, base_steps=8, levels=3, n0=n0, seed=77)
+        for n0 in n0_values
+    ]
+    mc_work = [result.steps_evaluated for result in mlmc_results]
+    mc_counts = [max(2, work // 32) for work in mc_work]
+    mc_results = [
+        asian_call(**params, steps=32, n=count, method="naive", seed=90 + i)
+        for i, count in enumerate(mc_counts)
+    ]
+    mc_work_actual = [count * 32 for count in mc_counts]
+
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
+    ax.loglog([result.steps_evaluated for result in mlmc_results],
+              [result.stderr for result in mlmc_results],
+              "o-", label="MLMC, finest grid = 32 steps")
+    ax.loglog(mc_work_actual,
+              [result.stderr for result in mc_results],
+              "s-", label="Ordinary MC, 32 steps")
+    ax.set(xlabel="Path-step work", ylabel="Estimated sampling standard error",
+           title="Asian Option: Multilevel Monte Carlo Efficiency")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend()
+    return _save_figure(fig, out_dir, "mlmc_asian_efficiency.png")
+
+
 def generate_all_advanced_plots(
     out_dir: Path = DEFAULT_OUT_DIR, *, barrier_paths: int = 40_000
 ) -> list[Path]:
@@ -235,6 +402,11 @@ def generate_all_advanced_plots(
         plot_barrier_brownian_bridge(out_dir, n_paths=barrier_paths),
         plot_heston_cos_error(out_dir),
         plot_merton_loss_contour(out_dir),
+        plot_fourier_pricer_comparison(out_dir),
+        plot_heston_qe_convergence(out_dir),
+        plot_svi_surface_and_local_vol(out_dir),
+        plot_discrete_dividend_exercise(out_dir),
+        plot_mlmc_efficiency(out_dir),
     ]
 
 

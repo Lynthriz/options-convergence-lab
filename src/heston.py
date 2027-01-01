@@ -112,10 +112,15 @@ def mc_heston(S: float, K: float, T: float, r: float, q: float,
               params: HestonParams, steps: int = 100, n: int = 50_000,
               scheme: str = "full_truncation", kind: str = "call",
               seed: int = 0) -> tuple[float, float, float]:
-    """Return (price, stderr, negative_variance_hit_rate)."""
+    """Return (price, stderr, negative_variance_hit_rate).
+
+    ``scheme='qe'`` uses Andersen's quadratic-exponential variance transition
+    and the martingale-corrected QE-M log-stock step. Its variance transitions
+    are non-negative by construction, so its negative-hit rate is zero.
+    """
     _validate_contract(S, K, T, r, q, params)
-    if scheme not in ("euler", "full_truncation"):
-        raise ValueError("scheme must be 'euler' or 'full_truncation'")
+    if scheme not in ("euler", "full_truncation", "qe"):
+        raise ValueError("scheme must be 'euler', 'full_truncation', or 'qe'")
     if kind not in ("call", "put"):
         raise ValueError("kind must be 'call' or 'put'")
     if not isinstance(steps, (int, np.integer)) or steps < 1:
@@ -131,7 +136,78 @@ def mc_heston(S: float, K: float, T: float, r: float, q: float,
     logS = np.full(n, log(S))
     v = np.full(n, float(v0))
     neg_hits = 0
+    if scheme == "qe" and xi > 0.0:
+        gamma1 = gamma2 = 0.5
+        rho_over_xi = rho / xi
+        k1 = gamma1 * dt * (kappa * rho_over_xi - 0.5) - rho_over_xi
+        k2 = gamma2 * dt * (kappa * rho_over_xi - 0.5) + rho_over_xi
+        k3 = gamma1 * dt * (1.0 - rho**2)
+        k4 = gamma2 * dt * (1.0 - rho**2)
+        mgf_argument = k2 + 0.5 * k4
+
     for _ in range(steps):
+        if scheme == "qe" and xi == 0.0:
+            decay = exp(-kappa * dt)
+            integrated_v = theta * dt + (v - theta) * (1.0 - decay) / kappa
+            integrated_v = np.maximum(integrated_v, 0.0)
+            logS += ((r - q) * dt - 0.5 * integrated_v
+                     + np.sqrt(integrated_v) * rng.standard_normal(n))
+            v = theta + (v - theta) * decay
+            continue
+
+        if scheme == "qe":
+            decay = exp(-kappa * dt)
+            mean = theta + (v - theta) * decay
+            variance = (v * xi**2 * decay * (1.0 - decay) / kappa
+                        + theta * xi**2 * (1.0 - decay)**2 / (2.0 * kappa))
+            mean = np.maximum(mean, 0.0)
+            variance = np.maximum(variance, 0.0)
+            psi = np.divide(variance, mean**2, out=np.zeros_like(mean), where=mean > 0.0)
+            quadratic = psi <= 1.5
+            v_next = np.zeros(n)
+            log_mgf = np.zeros(n)
+            deterministic = quadratic & (psi <= np.finfo(float).eps)
+            v_next[deterministic] = mean[deterministic]
+            log_mgf[deterministic] = mgf_argument * mean[deterministic]
+
+            stochastic_quadratic = quadratic & ~deterministic
+            if np.any(stochastic_quadratic):
+                psi_q = psi[stochastic_quadratic]
+                two_over_psi = 2.0 / psi_q
+                b2 = two_over_psi - 1.0 + np.sqrt(two_over_psi) * np.sqrt(two_over_psi - 1.0)
+                a = mean[stochastic_quadratic] / (1.0 + b2)
+                z_v = rng.standard_normal(np.count_nonzero(stochastic_quadratic))
+                v_next[stochastic_quadratic] = a * (np.sqrt(b2) + z_v)**2
+                denom = 1.0 - 2.0 * a * mgf_argument
+                if np.any(denom <= 0.0):
+                    raise ValueError("QE-M moment correction is not finite; increase steps")
+                log_mgf[stochastic_quadratic] = (-0.5 * np.log(denom)
+                                                 + mgf_argument * a * b2 / denom)
+
+            exponential = ~quadratic
+            if np.any(exponential):
+                psi_e = psi[exponential]
+                p = (psi_e - 1.0) / (psi_e + 1.0)
+                beta = (1.0 - p) / mean[exponential]
+                denominator = beta - mgf_argument
+                if np.any(denominator <= 0.0):
+                    raise ValueError("QE-M moment correction is not finite; increase steps")
+                u_v = rng.random(np.count_nonzero(exponential))
+                exp_v = np.zeros_like(u_v)
+                positive = u_v > p
+                exp_v[positive] = np.log((1.0 - p[positive])
+                                         / (1.0 - u_v[positive])) / beta[positive]
+                v_next[exponential] = exp_v
+                mgf = p + (1.0 - p) * beta / denominator
+                log_mgf[exponential] = np.log(mgf)
+
+            k0 = -(k1 + 0.5 * k3) * v - log_mgf
+            stock_variance = np.maximum(k3 * v + k4 * v_next, 0.0)
+            logS += ((r - q) * dt + k0 + k1 * v + k2 * v_next
+                     + np.sqrt(stock_variance) * rng.standard_normal(n))
+            v = v_next
+            continue
+
         z1 = rng.standard_normal(n)
         z2 = rho * z1 + rho_perp * rng.standard_normal(n)
         vp = np.maximum(v, 0.0)

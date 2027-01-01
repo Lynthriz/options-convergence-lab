@@ -227,6 +227,155 @@ def american_put_psor(S: float, K: float, T: float, r: float, sigma: float,
     return PSORResult(val, S_grid, full, times, boundary)
 
 
+def american_option_psor(
+    S: float,
+    K: float,
+    T: float,
+    r: float,
+    sigma: float,
+    q: float = 0.0,
+    kind: str = "put",
+    cash_dividends=(),
+    S_max: float = 400.0,
+    M: int = 200,
+    N_t: int = 200,
+    omega: float = 1.2,
+    tol: float = 1e-8,
+    max_iter: int = 500,
+) -> PSORResult:
+    """American call or put PSOR solver with scheduled cash dividends.
+
+    Each ``(time, amount)`` dividend is paid at its time measured from today.
+    At an ex-dividend date the backward solve maps the post-dividend value at
+    ``max(S - amount, 0)`` onto the pre-dividend stock grid, then applies the
+    American exercise obstacle. The time grid is split at every dividend date.
+    """
+    _validate_inputs(S, K, T, r, sigma, q, kind, S_max, M, N_t)
+    if not (0.0 < omega < 2.0):
+        raise ValueError("PSOR relaxation parameter omega must be in (0, 2)")
+    if not np.isfinite(tol) or tol <= 0.0:
+        raise ValueError("PSOR tolerance must be finite and positive")
+    if not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
+        raise ValueError("max_iter must be a positive integer")
+
+    dividends = np.asarray(cash_dividends, dtype=float)
+    if dividends.size == 0:
+        dividends = np.empty((0, 2), dtype=float)
+    if (dividends.ndim != 2 or dividends.shape[1] != 2
+            or not np.all(np.isfinite(dividends))):
+        raise ValueError("cash_dividends must contain finite (time, amount) pairs")
+    if (np.any(dividends[:, 0] <= 0.0) or np.any(dividends[:, 0] >= T)
+            or np.any(dividends[:, 1] < 0.0)):
+        raise ValueError("dividend times must lie in (0, T) and amounts must be non-negative")
+    if dividends.shape[0]:
+        dividends = dividends[np.argsort(dividends[:, 0])]
+        if np.any(np.diff(dividends[:, 0]) <= 0.0):
+            raise ValueError("cash dividend times must be unique")
+
+    S_grid = np.linspace(0.0, S_max, M + 1)
+    interior = S_grid[1:-1]
+    payoff = np.maximum((1.0 if kind == "call" else -1.0) * (interior - K), 0.0)
+    v = payoff.copy()
+    a, b, c = _tridiag_coeffs(M, r, q, sigma)
+    m = len(v)
+    base_tau = np.linspace(0.0, T, N_t + 1)
+    event_tau = T - dividends[:, 0] if dividends.shape[0] else np.empty(0)
+    for i, event in enumerate(event_tau):
+        nearest = int(np.argmin(np.abs(base_tau - event)))
+        if abs(base_tau[nearest] - event) <= 1e-12 * max(1.0, T):
+            event_tau[i] = base_tau[nearest]
+    tau_nodes = np.unique(np.concatenate((base_tau, event_tau)))
+    event_map = {float(tau): float(amount) for tau, amount in zip(event_tau, dividends[:, 1])}
+
+    def boundaries(tau: float) -> tuple[float, float]:
+        if kind == "put":
+            return K, 0.0
+        future_dividend_pv = sum(
+            amount * exp(-r * (tau - tau_event)) * exp(-q * tau_event)
+            for tau_event, amount in zip(event_tau, dividends[:, 1])
+            if tau_event < tau - 1e-12
+        )
+        continuation = max(S_max * exp(-q * tau) - future_dividend_pv
+                           - K * exp(-r * tau), 0.0)
+        return 0.0, max(continuation, S_max - K, 0.0)
+
+    times = [0.0]
+    boundary = [float(K)]
+    tau = 0.0
+    implicit_remaining = 4
+
+    for target_tau in tau_nodes[1:]:
+        interval = float(target_tau - tau)
+        if interval <= 0.0:
+            continue
+        if implicit_remaining > 0:
+            substeps = min(2, implicit_remaining)
+            step_schedule = [(interval / substeps, 1.0)] * substeps
+        else:
+            step_schedule = [(interval, 0.5)]
+
+        for step_dt, theta in step_schedule:
+            step_start = tau
+            step_end = tau + step_dt
+            v0_old, vM_old = boundaries(step_start)
+            v0_new, vM_new = boundaries(step_end)
+            g_old = np.zeros(m)
+            g_new = np.zeros(m)
+            g_old[0], g_old[-1] = a[0] * v0_old, c[-1] * vM_old
+            g_new[0], g_new[-1] = a[0] * v0_new, c[-1] * vM_new
+            rhs = (v + (1.0 - theta) * step_dt * (_apply_A(v, a, b, c) + g_old)
+                   + theta * step_dt * g_new)
+            diag = 1.0 - theta * step_dt * b
+            sub = -theta * step_dt * a
+            sup = -theta * step_dt * c
+
+            converged = False
+            for _ in range(max_iter):
+                max_error = 0.0
+                for j in range(m):
+                    numerator = rhs[j]
+                    if j > 0:
+                        numerator -= sub[j] * v[j - 1]
+                    if j < m - 1:
+                        numerator -= sup[j] * v[j + 1]
+                    gs = numerator / diag[j]
+                    updated = max(payoff[j], v[j] + omega * (gs - v[j]))
+                    max_error = max(max_error, abs(updated - v[j]))
+                    v[j] = updated
+                if max_error < tol:
+                    converged = True
+                    break
+            if not converged:
+                raise RuntimeError(
+                    f"PSOR did not converge within max_iter={max_iter} "
+                    f"at time-to-maturity {T - step_end:.6g}"
+                )
+            tau = step_end
+            if implicit_remaining > 0:
+                implicit_remaining -= 1
+
+        amount = event_map.get(float(target_tau))
+        if amount is not None:
+            full_post = np.concatenate(([boundaries(tau)[0]], v, [boundaries(tau)[1]]))
+            pre_div_spots = np.maximum(interior - amount, 0.0)
+            v = np.maximum(np.interp(pre_div_spots, S_grid, full_post), payoff)
+            implicit_remaining = 4
+
+        exercise = (v <= payoff + 1e-7) & (payoff > 0.0)
+        if np.any(exercise):
+            bnd = (float(interior[exercise].max()) if kind == "put"
+                   else float(interior[exercise].min()))
+        else:
+            bnd = float("nan")
+        times.append(float(target_tau))
+        boundary.append(bnd)
+
+    v0, vM = boundaries(T)
+    full = np.concatenate(([v0], v, [vM]))
+    value = float(CubicSpline(S_grid, full)(S))
+    return PSORResult(value, S_grid, full, np.asarray(times), np.asarray(boundary))
+
+
 def convergence_study(S: float, K: float, T: float, r: float, sigma: float,
                       q: float = 0.0, kind: str = "call", S_max: float = 400.0,
                       grid_sizes=(40, 80, 160, 320), rannacher: bool = True):
